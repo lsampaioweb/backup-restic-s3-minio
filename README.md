@@ -1,340 +1,284 @@
-# Restic Backup to a MinIO S3 Bucket on macOS or Ubuntu
+# Restic Backup to Local or MinIO Storage
 
-This guide explains how to use these Bash scripts to automate backups on macOS and Ubuntu, storing data in a MinIO-hosted S3 bucket with Restic. Restic is a fast, secure, and efficient backup program, and MinIO is a high-performance distributed object storage server.
+This project provides Bash scripts for creating, maintaining, checking, restoring, and copying Restic repositories on macOS and Ubuntu.
+
+The scripts support two repository backends:
+
+- `local`: a filesystem path such as `/media/luciano.souza/Luciano/Backup`
+- `minio`: an S3-compatible URL such as `s3:https://minio.example.test/my-bucket`
+
+The operating system is detected from `uname -s`. macOS (`Darwin`) and Linux (`Linux`, configured as Ubuntu) are supported.
+
+## How It Works
+
+The main workflow is:
+
+1. `init.sh` initializes a repository once.
+2. `backup.sh` creates a snapshot from an include file and an exclude file.
+3. `forget.sh` applies the configured retention policy.
+4. `prune.sh` removes unneeded repository data.
+5. `check.sh` checks repository integrity.
+
+`restic-backup.sh` runs steps 2 through 5 in that order. The scripts use `set -e`, so a failed step stops the workflow.
 
 ## Prerequisites
 
-Before using the script, make sure you have the following prerequisites installed and configured:
+Install the following on the machine that runs the scripts:
 
-1. **Restic**: Install Restic on your machine. You can download it from the [official website](https://restic.net/) or use any package manager.
+- [Restic](https://restic.net/)
+- Bash
+- `security` and macOS Keychain on macOS
+- `secret-tool` and a working Libsecret/DBus session on Ubuntu
+- `mc` is useful for managing MinIO, but the backup scripts call Restic directly and do not require `mc`
 
-    - macOS
-      ```bash
-      brew install restic
-      ```
+Example installation commands:
 
-    - Ubuntu
-      ```bash
-      apt install -y restic
-      ```
+```bash
+# macOS
+brew install restic
 
-1. **MinIO Client (mc)**: Install MinIO Client (mc) to manage MinIO resources. You can download it from the [MinIO website](https://min.io/download). Configure `mc` with your MinIO server information.
+# Ubuntu
+sudo apt install -y restic libsecret-tools
+```
 
-1. **Access Key and Secret Key**: You should have access to the MinIO S3 Bucket and obtain access and secret keys to configure `mc`.
-    - [Create Access and Secret keys on MinIO](https://github.com/lsampaioweb/home-edge-minio/blob/main/02-Config/04%20-%20Policies/02%20-%20restic.txt).
+Make every top-level script executable:
+
+```bash
+chmod u+x *.sh
+```
 
 ## Configuration
 
-1. Clone or download the script from this repository.
+Common settings are in `variables/main.sh`:
 
-1. Make the script executable:
+- `GOMAXPROCS=1` limits Go runtime parallelism. It is not a Restic-specific CPU setting.
+- Retention defaults to 24 monthly, 4 weekly, 30 daily, and 24 hourly snapshots. A repository-specific `retention.sh` can override these values. The Ubuntu `LSampaio` profile currently keeps 6 monthly, 4 weekly, 7 daily, and 8 hourly snapshots; the `fast` profile keeps the defaults.
+- The repository type is the first argument: `local` or `minio`.
 
-    ```bash
-    chmod u+x restic-backup.sh
-    ```
+The OS-specific files are selected automatically:
 
-    Customize these variables to match your specific MinIO and system configuration.
+| Platform | Local repository | MinIO repository |
+| --- | --- | --- |
+| macOS | `variables/macos-local.sh` | `variables/macos-minio.sh` |
+| Ubuntu/Linux | `variables/ubuntu-local.sh` | `variables/ubuntu-minio.sh` |
 
-    The scripts load `variables/main.sh` first and then load the OS-specific file that matches the repository type you pass in the command:
+The macOS configuration currently expects Restic at `/usr/local/bin/restic`. The Ubuntu configuration resolves Restic with `which restic`. Adjust those files if Restic is installed elsewhere.
 
-    - `local` on macOS: `variables/macos-local.sh`
-    - `minio` on macOS: `variables/macos-minio.sh`
-    - `local` on Ubuntu: `variables/ubuntu-local.sh`
-    - `minio` on Ubuntu: `variables/ubuntu-minio.sh`
+Do not put repository passwords or MinIO credentials in this README or in tracked files. The scripts read them at runtime through `passwordCommand`. MinIO profiles also set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 
-1. Open the file (`variables/main.sh`) in a text editor and customize the following variables of the script to match your configuration:
+## Credentials
 
-    - `GOMAXPROCS`: Set the number of CPU cores Restic should use.
-        - The default is `1`, but you can adjust it as needed based on your system's resources.
+The credential names must match the commands in the selected variables file.
 
-1. Open the file (`macOS: variables/macos.sh` or `Ubuntu: variables/ubuntu.sh`) in a text editor and customize the following variables of the script to match your configuration:
-
-    - `restic_path`: Set the path where the Restic application is installed.
-        - Replace `"/usr/local/bin/restic"` with the path in your OS.
-
-1. Open the file (`macOS: variables/macos-local.sh` or `Ubuntu: variables/ubuntu-local.sh`) in a text editor and customize the following variables of the script to match your configuration:
-
-    - `passwordCommand`: Specify the command to retrieve the password for the repository.
-        - Customize this command to match how you store your repository password. More in the next section.
-
-1. Open the file (`macOS: variables/macos-minio.sh` or `Ubuntu: variables/ubuntu-minio.sh`) in a text editor and customize the following variables of the script to match your configuration:
-
-    - `passwordCommand`: Specify the command to retrieve the password for the repository.
-        - Customize this command to match how you store your repository password. More in the next section.
-
-    - `AWS_ACCESS_KEY_ID`: This variable is used to configure Restic with the access key for connecting to MinIO.
-        - Replace `restic-backup-access-key-id` with the name you used on your Keychain.
-
-    - `AWS_SECRET_ACCESS_KEY`: This variable is used to configure Restic with the secret access key for connecting to MinIO.
-        - Replace `restic-backup-secret-access-key` with the name you used on your Keychain.
-
-## Save Your Passwords
-
-To enhance security, it is advisable not to store passwords in plaintext files or environment variables. Instead, we will utilize the `Keychain` (security) for macOS and `Libsecret` (secret-tool) for Ubuntu to securely manage these credentials.
-
-Use the commands below to create password entries, customizing them according to your needs:
-
-**macOS:**
-
-- Local
-    ```bash
-    # The password of the repository.
-    security add-generic-password -a $USER -U -s "restic_backup_local" -j "restic_backup_local" -w
-    ```
-
-- MinIO
-
-    ```bash
-    # The password of the repository.
-    security add-generic-password -a $USER -U -s "restic-backup-password" -j "restic-backup-password" -w
-
-    # The "ID" that Restic will use to connect to MinIO.
-    security add-generic-password -a $USER -U -s "restic-backup-access-key-id" -j "restic-backup-access-key-id" -w
-
-    # The "Password" that Restic will use to connect to MinIO.
-    security add-generic-password -a $USER -U -s "restic-backup-secret-access-key" -j "restic-backup-secret-access-key" -w
-    ```
-
-**Ubuntu:**
-
-- Local
-    ```bash
-    # The password of the repository.
-    secret-tool store --label="restic_backup_local" secret restic_backup_local
-    ```
-
-- MinIO
-    ```bash
-    # The password of the repository.
-    secret-tool store --label="restic-backup-password" secret restic-backup-password
-
-    # The "ID" that Restic will use to connect to MinIO.
-    secret-tool store --label="restic-backup-access-key-id" secret restic-backup-access-key-id
-
-    # The "Password" that Restic will use to connect to MinIO.
-    secret-tool store --label="restic-backup-secret-access-key" secret restic-backup-secret-access-key
-    ```
-
-## Usage
-
-### 1. Init
-
-The `init` script initializes the Restic repository. You only need to run this script once for each repository you create. To initialize a repository, execute the command with the appropriate type (`local` or `minio`) and the full path or URL to the repository.
-
-You can also pass an optional third argument (`[machine-name]`). When this argument is not provided, the scripts use the machine hostname (`hostname -s`) and, if there is no machine-specific include/exclude pair, they fall back to the default OS files.
-
-The `<repository>` can be:
-  - local: `/Volumes/Backup-03/macOS-Backup-Luciano`
-  - minio: `s3:https://api.edge-minio-01.lan.homelab/macbook-luciano`
+### macOS Keychain
 
 ```bash
-./init.sh local <repository> [machine-name]
-./init.sh minio <repository> [machine-name]
+# Repository password
+security add-generic-password -a "$USER" -U -s "restic_backup_local" -j "restic_backup_local" -w
+
+# MinIO repository password
+security add-generic-password -a "$USER" -U -s "restic-backup-password" -j "restic-backup-password" -w
+
+# MinIO access key
+security add-generic-password -a "$USER" -U -s "restic-backup-access-key-id" -j "restic-backup-access-key-id" -w
+
+# MinIO secret key
+security add-generic-password -a "$USER" -U -s "restic-backup-secret-access-key" -j "restic-backup-secret-access-key" -w
 ```
 
-### 2. Backup
+### Ubuntu Libsecret
 
-The `backup` script is used to create a backup snapshot of your specified source directory. You can run this script to regularly back up your data. Execute the following command to create a backup:
+```bash
+# Repository password
+secret-tool store --label="restic_backup_local" secret restic_backup_local
+
+# MinIO repository password
+secret-tool store --label="restic-backup-password" secret restic-backup-password
+
+# MinIO access key
+secret-tool store --label="restic-backup-access-key-id" secret restic-backup-access-key-id
+
+# MinIO secret key
+secret-tool store --label="restic-backup-secret-access-key" secret restic-backup-secret-access-key
+```
+
+Ubuntu scheduled jobs need access to the same DBus session and keyring as the interactive user. Verify credential lookup manually before using cron; a cron process may not have the required session environment.
+
+## Include and Exclude Files
+
+`backup.sh` always passes one `--files-from` file and one `--exclude-file` file to Restic.
+
+The default files are:
+
+```text
+files/macos/includes.txt
+files/macos/excludes.txt
+files/ubuntu/includes.txt
+files/ubuntu/excludes.txt
+```
+
+These files contain absolute paths and must be reviewed for each host. The checked-in examples contain paths for specific users and machines; they are not portable defaults.
+
+The Ubuntu default exclude file omits editor backup files, object and bytecode files, ISO and DEB packages, Windows executables and libraries (`*.exe`, `*.dll`), Java archives (`*.jar`), ZIP archives, Java heap dumps (`*.hprof`), caches, trash, temporary directories, runtime directories, and selected log files. Review these exclusions before relying on them; Restic will not back up excluded files.
+
+To use a machine-specific profile, provide a machine name or let the script use `hostname -s`:
+
+```text
+files/<os>/<machine-name>/includes.txt
+files/<os>/<machine-name>/excludes.txt
+```
+
+The machine profile is used only when both files exist. Otherwise, the default OS pair is used. The existing Ubuntu `mini-pc-01` profile is an example.
+
+Retention profiles are selected independently from machine profiles. For local repositories, the parent directory name selects the profile. For MinIO repositories, the bucket name selects the profile:
+
+```text
+files/ubuntu/LSampaio/retention.sh  <- /media/luciano.souza/LSampaio/Backup
+files/ubuntu/fast/retention.sh      <- /media/luciano.souza/fast/Backup
+files/ubuntu/<bucket>/retention.sh  <- s3:https://minio.example.test/<bucket>
+```
+
+The repository profile is derived from the command's repository argument; no repository paths or bucket names are hard-coded in the scripts. If no matching `retention.sh` exists, the default retention values are used.
+
+Backups receive a monthly tag based on `date +%B`, such as `January` or `November`.
+
+## Command Syntax
+
+For most commands:
+
+```bash
+./<script>.sh <local|minio> <repository> [machine-name]
+```
+
+Use quotes around repository paths or URLs containing shell-special characters. The current scripts do not safely support repository paths containing spaces.
+
+### Initialize
+
+Run once for each repository:
+
+```bash
+./init.sh local "/path/to/restic-repository" [machine-name]
+./init.sh minio "s3:https://minio.example.test/bucket" [machine-name]
+```
+
+### Backup and full routine
 
 ```bash
 ./backup.sh local <repository> [machine-name]
-./backup.sh minio <repository> [machine-name]
-```
-
-### 3. Full Backup Routine
-
-The `restic-backup` script is the main workflow for regular runs. It executes the following steps in sequence:
-
-1. `backup.sh`
-1. `forget.sh`
-1. `prune.sh`
-1. `check.sh`
-
-Use it when you want to run the full backup and maintenance routine in one command:
-
-```bash
 ./restic-backup.sh local <repository> [machine-name]
+
+./backup.sh minio <repository> [machine-name]
 ./restic-backup.sh minio <repository> [machine-name]
 ```
 
-## Automating Backups with `launchd` or `cron`
-
-You can automate your backups by scheduling the `restic-backup.sh` script to run at specific intervals using `launchd` or `cron`. This ensures that your files are regularly backed up and that the maintenance steps run without manual intervention. To set up a job to run the full routine every hour, follow these steps:
-
-**macOS:**
-
-1. Edit the `MacOS/restic-backup-[local|minio]-01.plist` file if you want to run the full routine more or less frequently:
-
-    ```bash
-    <key>StartInterval</key>
-    <!-- 3600 seconds = 1 hour -->
-    <integer>3600</integer>
-    <key>StartCalendarInterval</key>
-    <dict>
-        <key>Minute</key>
-        <!-- 0 minute mark of every hour -->
-        <integer>0</integer>
-    </dict>
-    ```
-
-1. Copy the Property List File to the correct path:
-
-    ```bash
-    cp MacOS/restic-backup-local-02.plist ~/Library/LaunchAgents/restic-backup-local-02.plist
-    cp MacOS/restic-backup-local-03.plist ~/Library/LaunchAgents/restic-backup-local-03.plist
-    cp MacOS/restic-backup-minio-01.plist ~/Library/LaunchAgents/restic-backup-minio-01.plist
-    ```
-
-1. Load the Launch Agent:
-
-    ```bash
-    launchctl load ~/Library/LaunchAgents/restic-backup-local-02.plist
-    launchctl load ~/Library/LaunchAgents/restic-backup-local-03.plist
-    launchctl load ~/Library/LaunchAgents/restic-backup-minio-01.plist
-    ```
-
-1. Start the Job:
-
-    ```bash
-    launchctl start restic-backup-local-02
-    launchctl start restic-backup-local-03
-    launchctl start restic-backup-minio-01
-    ```
-
-1. List the running jobs:
-
-    ```bash
-    launchctl list | grep restic-backup
-    ```
-
-1. Stop the Job:
-
-    ```bash
-    launchctl stop restic-backup-local-02
-    launchctl stop restic-backup-local-03
-    launchctl stop restic-backup-minio-01
-    ```
-
-1. Unload the Launch Agent:
-
-    ```bash
-    launchctl unload ~/Library/LaunchAgents/restic-backup-local-02.plist
-    launchctl unload ~/Library/LaunchAgents/restic-backup-local-03.plist
-    launchctl unload ~/Library/LaunchAgents/restic-backup-minio-01.plist
-    ```
-
-**Ubuntu:**
-
-1. Open your terminal.
-
-1. Edit your user's crontab by running the following command:
-
-    ```bash
-    crontab -e
-    ```
-
-1. This will open the crontab configuration in the default text editor. If prompted, choose your preferred text editor (e.g., nano, vim, or another).
-
-1. Add the following line to the crontab file to run the full routine every hour:
-
-    Make sure to replace `/path/to/restic-backup.sh` with the actual path to your script.
-
-   - `0` in the first position represents the minute (0-59).
-   - `*` in the second position represents the hour (0-23).
-   - `*` in the third position represents the day of the month (1-31).
-   - `*` in the fourth position represents the month (1-12).
-   - `*` in the fifth position represents the day of the week (0-6, where both 0 and 6 represent Sunday).
-
-    ```bash
-    # Run the full backup routine every hour.
-    0 * * * * /path/to/restic-backup.sh local <repository> >> /path/to/backup.log 2>&1
-    # Same as above, explicitly using a machine profile.
-    0 * * * * /path/to/restic-backup.sh local <repository> mini-pc-01 >> /path/to/backup.log 2>&1
-    # Run the full backup routine during business hours on weekdays.
-    0 8-18 * * 1-5 /media/luciano.souza/Luciano/script/restic/restic-backup.sh local /media/luciano.souza/Luciano/Backup >> /media/luciano.souza/Luciano/backup.log 2>&1
-    ```
-
-1. Save and exit the text editor. The cron job is now set up.
-
-1. The cron service will automatically run your script every hour.
-
-**Note**: Ensure that the script has execute permissions, as mentioned in the previous sections of this README.
-
-Remember to adjust the cron schedule to your specific needs. If you want to run the routine more or less frequently, you can modify the cron expression accordingly. That's it! Your script will now run automatically every hour as scheduled.
-
-# Other Restic Bash Scripts
-
-This repository includes a set of other Bash scripts as well. Each script is designed to perform a specific task related to managing Restic backups.
-
-### 1. Check
-
-The `check` script verifies the integrity of the Restic repository, ensuring that your backups are healthy and free from corruption. Use this script to perform repository checks. Run the following command to check your repository:
+### Repository maintenance
 
 ```bash
-./check.sh local <repository> [machine-name]
-./check.sh minio <repository> [machine-name]
+./check.sh <local|minio> <repository> [machine-name]
+./snapshots.sh <local|minio> <repository> [machine-name]
+./forget.sh <local|minio> <repository> [machine-name]
+./prune.sh <local|minio> <repository> [machine-name]
+./unlock.sh <local|minio> <repository> [machine-name]
 ```
 
-### 2. Snapshots
+`forget.sh` removes snapshot references according to the retention policy. `prune.sh` is a separate operation that reclaims unused data.
 
-The `snapshots` script provides a list of all available snapshots in your Restic repository. It allows you to view and manage your snapshots easily. To list your snapshots, use the following command:
+### Restore
 
 ```bash
-./snapshots.sh local <repository> [machine-name]
-./snapshots.sh minio <repository> [machine-name]
+./restore.sh <local|minio> <repository> [machine-name] [snapshot-id] [target]
 ```
 
-### 3. Forget
-
-The `forget` script is used to manage retention policies for your snapshots. You can use it to remove old snapshots and save storage space. To manage snapshots retention, execute the following command:
+Defaults are snapshot `latest` and target `/tmp/$USER/backup`:
 
 ```bash
-./forget.sh local <repository> [machine-name]
-./forget.sh minio <repository> [machine-name]
+./restore.sh local <repository>
+./restore.sh local <repository> my-host latest /tmp/restore
 ```
 
-### 4. Prune
+Because the arguments are positional, provide a machine-name placeholder when supplying a snapshot ID or target.
 
-The `prune` script removes unneeded data from the repository after old snapshots have been forgotten. Run it when you want to reclaim repository space:
+### Copy snapshots
+
+The destination repository is the second argument and the source repository is the fourth:
 
 ```bash
-./prune.sh local <repository> [machine-name]
-./prune.sh minio <repository> [machine-name]
+./copy.sh <local|minio> <destination-repository> [machine-name] <source-repository>
 ```
 
-### 5. Restore
-
-The `restore` script is used to recover files and directories from a backup repository. You can use it to restore specific snapshots or specific files and directories within a snapshot. To perform a restore, execute the following command:
-
-If `snapshotId` is not provided, the script restores the `latest` snapshot. If `target` is not provided, the default restore directory is `/tmp/$USER/backup`.
+For example:
 
 ```bash
-./restore.sh local <repository> [machine-name] [snapshotId] [target]
-./restore.sh minio <repository> [machine-name] [snapshotId] [target]
+./copy.sh local /media/backups/destination my-host /media/backups/source
 ```
 
-### 6. Unlock
+The selected profile's password and MinIO credentials must be able to access both repositories.
 
-The `unlock` script removes stale locks from the repository. Use it if a previous Restic operation was interrupted and left the repository locked:
+## macOS launchd
+
+The checked-in plists contain hard-coded paths under `/Users/lsampaio/Luciano/...`. Edit the script, repository, and log paths before installing them. Create the referenced log directory first.
+
+The two local jobs run on staggered four-hour schedules. The MinIO job has `RunAtLoad`, a 3600-second interval, and a calendar trigger at minute 15. These are not all equivalent to “every hour”.
+
+Install and load the jobs:
 
 ```bash
-./unlock.sh local <repository> [machine-name]
-./unlock.sh minio <repository> [machine-name]
+mkdir -p ~/Library/LaunchAgents /Users/lsampaio/Luciano/logs
+cp MacOS/restic-backup-local-02.plist ~/Library/LaunchAgents/
+cp MacOS/restic-backup-local-03.plist ~/Library/LaunchAgents/
+cp MacOS/restic-backup-minio-01.plist ~/Library/LaunchAgents/
+
+launchctl load ~/Library/LaunchAgents/restic-backup-local-02.plist
+launchctl load ~/Library/LaunchAgents/restic-backup-local-03.plist
+launchctl load ~/Library/LaunchAgents/restic-backup-minio-01.plist
 ```
 
-### 7. Copy
-
-The `copy` script copies snapshots from one repository to another. It expects a destination repository first and a source repository second:
+The MinIO plist label is `restic-backup-minio`, not `restic-backup-minio-01`. Inspect labels with:
 
 ```bash
-./copy.sh local <destination-repository> [machine-name] <source-repository>
-./copy.sh minio <destination-repository> [machine-name] <source-repository>
+launchctl list | grep restic-backup
 ```
+
+Stop and unload using the labels and plist paths from the installed files:
+
+```bash
+launchctl stop restic-backup-local-02
+launchctl stop restic-backup-local-03
+launchctl stop restic-backup-minio
+
+launchctl unload ~/Library/LaunchAgents/restic-backup-local-02.plist
+launchctl unload ~/Library/LaunchAgents/restic-backup-local-03.plist
+launchctl unload ~/Library/LaunchAgents/restic-backup-minio-01.plist
+```
+
+## Ubuntu cron
+
+Edit the user's crontab:
+
+```bash
+crontab -e
+```
+
+Use real paths and repository values, not angle-bracket placeholders:
+
+```cron
+# Example: run the full routine at the start of every hour.
+0 * * * * /absolute/path/to/restic-backup.sh local /absolute/path/to/repository >> /absolute/path/to/backup.log 2>&1
+```
+
+Before enabling cron, test the exact command interactively and confirm that `secret-tool lookup` works in the scheduled environment. Ensure the include/exclude files, Restic binary, repository, and log path are readable and writable by the cron user.
 
 ## Troubleshooting
 
-If you encounter any issues or errors while running the script, refer to the error messages and check your configuration. You can also consult the official documentation for Restic and MinIO.
+- `Unsupported operating system`: only `Darwin` and `Linux` are supported.
+- A missing `variables/<os>-<type>.sh` error: use exactly `local` or `minio` as the first argument.
+- Restic cannot be found: update `variables/macos.sh` or verify `which restic` on Ubuntu.
+- Credential lookup fails: verify the Keychain item or Libsecret key and test the command from the same user and session.
+- The wrong files are backed up: check the host name and confirm that both machine-specific files exist; otherwise the OS defaults are used.
+- launchd does not run: update hard-coded plist paths and create the log directory.
+- cron cannot read credentials: provide a DBus/keyring session or use an execution environment that supports Libsecret.
+- A repository is locked: run `unlock.sh` only after confirming that no Restic process is still using the repository.
 
-## Contributing
+## License
 
-If you encounter any issues with the script or have suggestions for improvements, feel free to create a pull request or open an issue in the GitHub repository.
+See [LICENSE](LICENSE).

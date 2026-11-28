@@ -5,6 +5,11 @@
 *.bak
 *.iso
 *.deb
+*.exe
+*.dll
+*.jar
+*.zip
+*.hprof
 ~/.cache
 ~/.local/share/Trash
 /var/log/*

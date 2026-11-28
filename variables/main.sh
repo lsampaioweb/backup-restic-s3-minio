@@ -82,3 +82,29 @@ fi
 
 # Load the variables based on the operating system.
 . $(dirname "$0")/variables/${operating_system}-$repository_type.sh
+
+# Select an optional retention profile from the repository name. Local
+# repositories use their parent directory; S3 repositories use their bucket.
+repository_profile=""
+
+if [ "$repository_type" == "local" ]; then
+  repository_path=${repository%/}
+  repository_profile=$(basename "$(dirname "$repository_path")")
+
+elif [ "$repository_type" == "minio" ]; then
+  repository_url=${repository#s3:}
+  repository_url=${repository_url%%\?*}
+  repository_url=${repository_url%/}
+  repository_profile=$(basename "$repository_url")
+fi
+
+if [ -n "$repository_profile" ] && [[ ! "$repository_profile" =~ ^[[:alnum:]_.-]+$ ]]; then
+  echo "Invalid repository profile: $repository_profile"
+  exit 1
+fi
+
+retention_file=$(dirname "$0")/files/${operating_system}/${repository_profile}/retention.sh
+
+if [ -f "$retention_file" ]; then
+  . "$retention_file"
+fi
